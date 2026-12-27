@@ -1,0 +1,48 @@
+{
+  "name": "dsh-media-convert",
+  "version": "0.1.2",
+  "description": "DeepSeek Harness 格式转换插件：图片/音频/视频批量互转，本机 ffmpeg，工具型插件（无网页界面），适配 DSH 0.4",
+  "author": "nxjwqwe",
+  "license": "MIT",
+  "type": "module",
+  "main": "lib/index.js",
+  "files": [
+    "lib",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "ffmpeg",
+    "media",
+    "converter",
+    "transcode",
+    "media-convert"
+  ],
+  "homepage": "https://github.com/nxjwqwe/dsh-media-convert#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nxjwqwe/dsh-media-convert.git"
+  },
+  "bugs": {
+    "url": "https://github.com/nxjwqwe/dsh-media-convert/issues"
+  },
+  "scripts": {
+    "test": "node test/run.mjs"
+  },
+  "engines": {
+    "dsh": "^0.4.0-alpha.1",
+    "node": ">=22"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-tools": "^0.4.0-alpha.1"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

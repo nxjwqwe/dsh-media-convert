@@ -1,0 +1,8 @@
+node_modules/
+*.tgz
+*.zip
+converted/
+converted*/
+test-pack/
+media-convert-*/
+.DS_Store
