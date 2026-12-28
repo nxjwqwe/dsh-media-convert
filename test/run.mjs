@@ -8,7 +8,8 @@ import { fileURLToPath } from 'node:url';
 import {
   classifyByExtension, normalizeTarget, allowedTargets, canStreamCopy,
   buildFfmpegArgs, uniqueOutputPath, planConversion, convertBatch, checkEnvironment,
-  isPathWithin, formatVerify,
+  isPathWithin, formatVerify, explainFfmpegError, parseFfmpegProgress,
+  createProgressTracker, startConversionJob, getConversionJob, cancelConversionJob,
 } from '../lib/core.js';
 
 let passed = 0, failed = 0;
@@ -186,7 +187,7 @@ await test('tool registration via stubbed @deepseek-ai/dsh-tools', async () => {
   assert.deepEqual(plugin.inject, ['tools']);
   const tools = [];
   plugin.apply({ tools: { register: (t) => tools.push(t) } });
-  assert.deepEqual(tools.map((t) => t.name), ['media_convert_check', 'media_convert_plan', 'media_convert']);
+  assert.deepEqual(tools.map((t) => t.name), ['media_convert_check', 'media_convert_plan', 'media_convert', 'media_convert_start', 'media_convert_status', 'media_convert_cancel']);
   for (const t of tools) {
     assert.ok(t.description.length > 10);
     assert.equal(t.output.schema.type, 'object');
@@ -222,6 +223,149 @@ await test('tool registration via stubbed @deepseek-ai/dsh-tools', async () => {
   for (const k of Object.keys(convert.output.schema.properties.results.items.properties)) {
     assert.ok(k in fake.results[0], `result missing ${k}`);
   }
+  // Job tools: status render shows percent/counts; unknown jobId errors clearly.
+  const statusTool = tools[4];
+  const fakeJob = {
+    jobId: 'job-test-1', state: 'running', total: 3, done: 1, converted: 1, copied: 0,
+    failed: 0, skipped: 0, cancelled: 0, running: 1, queued: 1, percent: 50,
+    elapsedMs: 5000, startedAt: '', finishedAt: '', outputDir: '', message: '',
+    entries: [
+      { input: 'a.mkv', output: 'a.mp4', kind: 'video', target: 'mp4', state: 'converted', percent: 100, reason: '', verify: '验收通过', method: '', bytesOut: 10 },
+      { input: 'b.mkv', output: 'b.mp4', kind: 'video', target: 'mp4', state: 'running', percent: 50, reason: '', verify: '', method: '', bytesOut: 0 },
+      { input: 'c.mkv', output: 'c.mp4', kind: 'video', target: 'mp4', state: 'queued', percent: 0, reason: '', verify: '', method: '', bytesOut: 0 },
+    ],
+  };
+  const jobText = statusTool.output.render({}, fakeJob)[0].text;
+  assert.ok(jobText.includes('进度 50%') && jobText.includes('b.mkv') && jobText.includes('50%'), jobText);
+  for (const k of Object.keys(statusTool.output.schema.properties)) assert.ok(k in fakeJob, `job missing ${k}`);
+  for (const k of Object.keys(statusTool.output.schema.properties.entries.items.properties)) {
+    assert.ok(k in fakeJob.entries[0], `entry missing ${k}`);
+  }
+  await assert.rejects(() => statusTool.execute({ jobId: 'job-nope' }), /找不到转换任务/);
+});
+
+
+await test('friendly error messages cover common ffmpeg failures', () => {
+  const cases = [
+    ['[mov,mp4] moov atom not found\nInvalid data found when processing input', {}, /损坏|不是真正的/],
+    ['Error opening input: Invalid argument', { target: 'mp4' }, /损坏|不是真正的 mp4/],
+    ['Permission denied', {}, /没有权限写入/],
+    ['av_interleaved_write_frame(): No space left on device', {}, /磁盘空间不足/],
+    ["Unknown encoder 'libx264'", { target: 'mp4' }, /缺少.*编码器/],
+    ['Decoder (codec hevc) not found for input stream', {}, /无法识别.*编码/],
+    ['Could not find codec parameters for stream 0', {}, /无法识别.*编码/],
+    ['The file is being used by another process', {}, /被其他程序占用/],
+    ['[timeout]', { timeout: true }, /转换超时/],
+    ['', { cancelled: true }, /已取消/],
+    ['输出文件为空', {}, /没有生成内容/],
+    ['Output stream is encrypted, DRM protected', {}, /加密\/DRM/],
+    ['something totally unexpected happened', { code: 1 }, /转换失败/],
+  ];
+  for (const [stderr, ctx, re] of cases) {
+    const msg = explainFfmpegError(stderr, ctx);
+    assert.match(msg, re, `${stderr} -> ${msg}`);
+    assert.ok(!msg.includes('\n'), 'single line: ' + msg);
+  }
+  // No raw multi-line stderr dump leaks through.
+  const dump = explainFfmpegError('line1\nline2\nInvalid data found when processing input', {});
+  assert.ok(!dump.includes('line1'), dump);
+});
+
+await test('ffmpeg progress parsing + throttled percent tracker', () => {
+  const p = parseFfmpegProgress('frame=120\nfps=24.0\nout_time_ms=5000000\nspeed=2x\nprogress=continue\n');
+  assert.equal(p.outTimeSec, 5);
+  assert.equal(p.frame, 120);
+  assert.equal(p.done, false);
+  assert.equal(parseFfmpegProgress('out_time=00:01:30.500000\nprogress=end\n').outTimeSec, 90.5);
+  const seen = [];
+  const tracker = createProgressTracker({ durationSec: 10, onPercent: (x) => seen.push(x.percent) });
+  tracker.push('out_time_ms=1000000\nprogress=continue\n'); // 10%
+  tracker.push('out_time_ms=1050000\nprogress=continue\n'); // 10% again, throttled
+  tracker.push('out_time_ms=5000000\nprog'); // split chunk
+  tracker.push('ress=continue\n'); // 50%
+  tracker.push('out_time_ms=10000000\nprogress=end\n'); // 100%
+  assert.deepEqual(seen, [10, 50, 100]);
+  const unknown = [];
+  createProgressTracker({ durationSec: 0, onPercent: (x) => unknown.push(x.percent) })
+    .push('out_time_ms=1000000\nprogress=end\n');
+  assert.deepEqual(unknown, [-1]);
+  const argv = buildFfmpegArgs({ input: 'i.mkv', output: 'o.mp4', kind: 'video', target: 'mp4', copy: false });
+  assert.ok(argv.includes('-progress') && argv.includes('pipe:1'));
+});
+
+const waitForJob = async (jobId, states) => {
+  for (let i = 0; i < 200; i++) {
+    const snap = getConversionJob(jobId);
+    if (snap && states.includes(snap.state)) return snap;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  throw new Error('job did not reach ' + states.join('/'));
+};
+
+await test('job lifecycle with fake runner: start -> status done, percent 100', async () => {
+  const dir = path.join(tmp, 'job-ok');
+  await fs.mkdir(dir, { recursive: true });
+  await fs.writeFile(path.join(dir, 'a.png'), 'x');
+  await fs.writeFile(path.join(dir, 'b.wav'), 'x');
+  await fs.writeFile(path.join(dir, 'c.txt'), 'x');
+  const fakeRunner = async (cmd, argv, opts) => {
+    if (cmd === 'ffprobe') {
+      return { code: 0, stdout: JSON.stringify({ format: { duration: '10' }, streams: [{ codec_type: 'video', codec_name: 'png', width: 8, height: 8 }] }), stderr: '' };
+    }
+    const output = argv[argv.length - 1];
+    if (opts.onStdout) opts.onStdout('out_time_ms=5000000\nprogress=continue\n');
+    await new Promise((r) => setTimeout(r, 20));
+    await fs.writeFile(output, 'converted');
+    if (opts.onStdout) opts.onStdout('out_time_ms=10000000\nprogress=end\n');
+    return { code: 0, stdout: '', stderr: '' };
+  };
+  const started = await startConversionJob(
+    { inputs: [dir], imageTo: 'jpg', audioTo: 'mp3', outputDir: path.join(tmp, 'job-ok-out') },
+    { ffmpegPath: 'ffmpeg', ffprobePath: 'ffprobe', runner: fakeRunner },
+  );
+  assert.ok(started.jobId.startsWith('job-'));
+  assert.equal(started.total, 3);
+  assert.equal(started.state, 'running');
+  const done = await waitForJob(started.jobId, ['done', 'failed', 'cancelled']);
+  assert.equal(done.state, 'done', JSON.stringify(done));
+  assert.equal(done.percent, 100);
+  assert.equal(done.done, 2);
+  assert.equal(done.skipped, 1);
+  assert.equal(done.failed, 0);
+  assert.ok(done.entries.every((e) => e.percent === 100));
+  assert.ok(done.elapsedMs >= 0 && done.finishedAt);
+  assert.equal(getConversionJob('job-does-not-exist'), null);
+});
+
+await test('job cancel kills running work and marks the rest cancelled', async () => {
+  const dir = path.join(tmp, 'job-cancel');
+  await fs.mkdir(dir, { recursive: true });
+  await fs.writeFile(path.join(dir, 'a.wav'), 'x');
+  await fs.writeFile(path.join(dir, 'b.wav'), 'x');
+  let ffmpegStarted = false;
+  const hangingRunner = (cmd, argv, opts) => new Promise((resolve) => {
+    ffmpegStarted = true;
+    const done = () => resolve({ code: -1, stdout: '', stderr: '' });
+    if (opts.signal && opts.signal.aborted) done();
+    else if (opts.signal) opts.signal.addEventListener('abort', done, { once: true });
+  });
+  const started = await startConversionJob(
+    { inputs: [dir], audioTo: 'mp3', outputDir: path.join(tmp, 'job-cancel-out'), concurrency: 1 },
+    { ffmpegPath: 'ffmpeg', ffprobePath: '', runner: hangingRunner },
+  );
+  for (let i = 0; i < 100 && !ffmpegStarted; i++) await new Promise((r) => setTimeout(r, 5));
+  assert.ok(ffmpegStarted, 'ffmpeg should be running before cancel');
+  const mid = getConversionJob(started.jobId);
+  assert.equal(mid.state, 'running');
+  assert.equal(mid.running, 1);
+  assert.equal(mid.queued, 1);
+  const cancelled = await cancelConversionJob(started.jobId);
+  assert.equal(cancelled.state, 'cancelled', JSON.stringify(cancelled));
+  assert.equal(cancelled.cancelled, 2);
+  assert.ok(cancelled.entries.every((e) => e.state === 'cancelled' && /已取消/.test(e.reason)), JSON.stringify(cancelled.entries));
+  assert.equal(await cancelConversionJob('job-does-not-exist'), null);
+  // Originals untouched.
+  assert.equal(await fs.readFile(path.join(dir, 'a.wav'), 'utf8'), 'x');
 });
 
 let hasFfmpeg = true;
@@ -348,6 +492,20 @@ if (hasFfmpeg) {
     );
     assert.equal(r.failed, 0, JSON.stringify(r.results));
     assert.ok(r.results[0].verify.includes('未验收') && r.results[0].verify.includes('ffprobe'), r.results[0].verify);
+  });
+  await test('integration: background job converts with real ffmpeg', async () => {
+    const out = path.join(tmp, 'job-real-out');
+    const started = await startConversionJob({
+      inputs: [path.join(media, 'tone.wav'), path.join(media, 'clip.mkv')],
+      audioTo: 'mp3', videoTo: 'mp4', outputDir: out,
+    });
+    assert.equal(started.total, 2);
+    const done = await waitForJob(started.jobId, ['done', 'failed', 'cancelled']);
+    assert.equal(done.state, 'done', JSON.stringify(done));
+    assert.equal(done.percent, 100);
+    assert.equal(done.done, 2);
+    assert.ok((await fs.stat(path.join(out, 'tone.mp3'))).size > 0);
+    assert.ok((await fs.stat(path.join(out, 'clip.mp4'))).size > 0);
   });
 } else {
   console.log('skip - ffmpeg not available, integration tests skipped');

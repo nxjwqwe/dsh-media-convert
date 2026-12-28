@@ -7,7 +7,7 @@
 给 DeepSeek Harness（DSH）的**格式转换插件**：图片、音频、视频批量互转，全部在本机用 ffmpeg 完成，文件不出电脑。
 
 - 兼容 **DSH 0.4** 线，已在 **DSH 0.4.0-rc.1 Windows 桌面版**（profile: `desktop`）真机验证
-- **纯工具型插件**：没有网页界面、没有 HTTP 接口，只给 agent 注册 3 个工具。好处是避开了 0.4 版移除 `connection.requestRejection` 后一批带界面的媒体插件集体报错的问题；代价是 v1 没有拖拽面板，用自然语言让 agent 转即可。
+- **纯工具型插件**：没有网页界面、没有 HTTP 接口，只给 agent 注册 6 个工具。好处是避开了 0.4 版移除 `connection.requestRejection` 后一批带界面的媒体插件集体报错的问题；代价是 v1 没有拖拽面板，用自然语言让 agent 转即可。
 
 ## 它比普通转换强在哪
 
@@ -24,7 +24,10 @@
 |---|---|
 | `media_convert_check` | 检查 ffmpeg/ffprobe 是否可用、版本、支持哪些目标格式；缺失时给安装提示（不自动下载） |
 | `media_convert_plan` | 预检：展开文件/文件夹、分类、算输出路径、报告跳过与冲突，不写文件 |
-| `media_convert` | 执行批量转换，返回逐文件结果 |
+| `media_convert` | 执行批量转换并等全部转完，返回逐文件结果（文件少时用） |
+| `media_convert_start` | 后台启动批量转换，立刻返回 jobId（文件多、视频大时用） |
+| `media_convert_status` | 查询后台任务进度：百分比、完成/失败计数、逐文件状态 |
+| `media_convert_cancel` | 取消后台任务：停掉正在跑的 ffmpeg，清半成品，未开始的不再转 |
 
 ## 支持的格式
 
@@ -70,13 +73,13 @@ dsh plugin --profile desktop add dsh-media-convert
 **方式 A：插件页安装（推荐）**
 
 1. 打开 DSH 桌面端，左侧栏点「插件」→「添加插件」。
-2. 粘贴 `dsh-media-convert-0.1.2.tgz` 的完整路径（不带引号），确认包名 `dsh-media-convert`、版本 `0.1.2` 后安装。
+2. 粘贴 `dsh-media-convert-0.2.0.tgz` 的完整路径（不带引号），确认包名 `dsh-media-convert`、版本 `0.2.0` 后安装。
 3. 启用后重启桌面端。
 
 **方式 B：命令行**
 
 ```powershell
-dsh plugin --profile desktop add "$env:USERPROFILE\Downloads\dsh-media-convert-0.1.2.tgz"
+dsh plugin --profile desktop add "$env:USERPROFILE\Downloads\dsh-media-convert-0.2.0.tgz"
 ```
 
 路径换成你实际保存的位置。如果 `dsh` 不在 PATH 里，用桌面端自带的 CLI（安装目录 `resources\runtime\cli\bin\dsh.cmd`），不要用 npm 全局装的 dsh，它改不到桌面版的 profile。也可以把解压后的插件文件夹路径直接 add 进去（本地目录安装，改代码后重启即生效）。
@@ -92,6 +95,7 @@ dsh plugin --profile desktop add "$env:USERPROFILE\Downloads\dsh-media-convert-0
 - 「把 `D:\视频` 整个文件夹的视频都抽成 mp3，子文件夹也要」
 - 「先别转，列一下这个文件夹转成 mp4 会生成哪些文件」→ 走预检
 - 「把这段视频做成 GIF，宽 480」
+- 「把 `D:\视频` 整个文件夹转成 mp4」→ 文件多时 agent 会后台启动转换，隔一会儿报一次进度（百分比、完成几个），你说「停」就能取消
 
 递归扫描文件夹时，输入根目录下名为 `converted`、`converted2` 等旧输出目录不会被重复扫入（直接把其中的文件或文件夹作为输入则照常处理）。
 
@@ -116,7 +120,7 @@ dsh plugin --profile desktop remove dsh-media-convert
 
 ## 已知限制（v1）
 
-- 没有图形界面/拖拽面板，靠对话调用工具。
+- 没有图形界面/拖拽面板，靠对话调用工具；进度通过后台任务查询（`media_convert_status`）转告，不是实时进度条。没装 ffprobe 时拿不到源文件时长，单文件百分比显示为未知，只按完成文件数计进度。
 - 不做裁剪、水印、字幕烧录、元数据编辑（专注把转换做稳）。
 - HEIC/AVIF 等格式取决于本机 ffmpeg 是否带对应解码/编码器，`media_convert_check` 会如实列出。
 - 加密/DRM 文件无法转换。
@@ -130,6 +134,10 @@ dsh plugin --profile desktop remove dsh-media-convert
 - **输出文件已存在**：默认自动改名不覆盖，这是预期行为；想跳过传 `overwrite: "skip"`。
 
 ## 更新日志
+
+### v0.2.0
+- **转换进度反馈（任务式）**：新增 `media_convert_start` / `media_convert_status` / `media_convert_cancel` 三个工具。文件多或视频大时后台启动转换，agent 轮询状态把百分比、完成/失败/跳过计数和逐文件状态转告用户；取消会真正停掉正在跑的 ffmpeg 并清掉半成品。单文件百分比来自 ffmpeg 实时进度（需 ffprobe 提供源时长；没有 ffprobe 时百分比为未知，按文件数计）。原 `media_convert` 同步转换保留不变，小批量照常用。
+- **报错说人话**：文件损坏、磁盘满、没权限、文件被占用、缺编码器、加密/DRM、超时、验收没通过等常见失败，改为中文说明加可操作建议，不再直接甩 ffmpeg 英文日志。
 
 ### v0.1.2
 - 修复第三次重名覆盖：`name` 与 `name (1)` 都存在时规划并写入 `name (2)`，依此类推；落盘用排他方式，`rename` 策略绝不覆盖已有产物。

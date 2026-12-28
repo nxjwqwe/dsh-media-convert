@@ -1,6 +1,6 @@
 {
   "name": "dsh-media-convert",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "DeepSeek Harness 格式转换插件：图片/音频/视频批量互转，本机 ffmpeg，工具型插件（无网页界面），适配 DSH 0.4",
   "author": "nxjwqwe",
   "license": "MIT",
